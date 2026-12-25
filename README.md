@@ -1,2 +1,1 @@
-fuck formalism
-fuck stupid teachers
+使用说明:请先在浏览器插件里下载“油猴”插件,然后将该脚本导入进插件.若有不会请打开您的ai工具帮助你查找~
