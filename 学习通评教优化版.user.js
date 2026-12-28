@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         学习通评教
 // @namespace    https://local.tools/chaoxing-eval
-// @version      4.1.0
+// @version      4.1.1
 // @description  学习通评教：高延迟耐受、重复教师课程行精确识别、自动筛选未评、自动翻页续评、防提交后重复跳转碰撞，支持一键启动自动检测登录并开始评教。
 // @author       local
 // @match        *://*.chaoxing.com/*
@@ -131,6 +131,7 @@
     returnUrl: '', mainListUrl: '', mainListPage: 1, pageCursor: 1,
     walkCtx: '', walkPages: [],
     emptyScans: 0, verifyReloaded: false, unknownCount: 0,
+    filterDoneCtx: '', filterDoneAt: 0,
     submitEvidence: null,
     startedAt: 0, lastProgressAt: 0, lastRouteAt: 0, lastCompactAt: 0,
   };
@@ -961,15 +962,22 @@
 
   /* ==================== 筛选 / 分页 ==================== */
   function isPendingFilterActive(doc) {
-    const headers = [...doc.querySelectorAll('thead th, .el-table__header th')].filter(visible);
+    const headers = [...doc.querySelectorAll('thead th, .el-table__header th, th, [class*="table-header"]')].filter(visible);
     if (headers.some((th) => /评价状态|提交状态/.test(text(th)) && /未评|待评|未完成/.test(text(th)))) return true;
     const sel = [...doc.querySelectorAll('select')].find((s) => visible(s) && /未评|未完成|待评/.test(s.options[s.selectedIndex]?.text || ''));
     if (sel) return true;
+    const rows = dataRows(doc);
+    if (rows.length > 0 && rows.every((r) => rowStatus(r) === 'pending')) return true;
     return false;
   }
-  async function applyHeaderStatusFilter(doc, runId) {
+  function markFilterAttempted(filterCtx) {
+    state.filterDoneCtx = filterCtx;
+    state.filterDoneAt = nowMs();
+    saveState();
+  }
+  async function applyHeaderStatusFilter(doc, runId, filterCtx) {
     if (headerFilterUnavailable) return false;
-    const statusHeader = [...doc.querySelectorAll('thead th, .el-table__header th')]
+    const statusHeader = [...doc.querySelectorAll('thead th, .el-table__header th, th')]
       .find((th) => visible(th) && /评价状态|提交状态/.test(text(th)));
     if (!statusHeader) return false;
     const trigger = statusHeader.querySelector('.el-dropdown-link, .el-table__column-filter-trigger, [class*="dropdown"], [class*="filter"], .cell, span, div') || statusHeader;
@@ -986,6 +994,7 @@
       if (isLive(runId)) headerFilterUnavailable = true;
       return false;
     }
+    markFilterAttempted(filterCtx);
     log('表头筛选切换到：', text(option));
     realClick(option);
     await sleep(CFG.filterSettleDelay);
@@ -997,11 +1006,15 @@
   async function ensurePendingFilter(doc, ctx, runId) {
     if (!CFG.autoFilter || !isLive(runId)) return false;
     if (isPendingFilterActive(doc)) return false;
-    const tryKey = ctx + '|' + normUrl(doc.URL);
+    const filterCtx = ctx + '|' + (state.qKey || 'root');
+    if (state.filterDoneCtx === filterCtx) return false;
+    if (state.filterDoneAt && nowMs() - state.filterDoneAt < 15000) return false;
+    const tryKey = filterCtx + '|' + normUrl(doc.URL);
     if (lastFilterTriedKey === tryKey) return false;
     lastFilterTriedKey = tryKey;
+    markFilterAttempted(filterCtx);
 
-    if (ctx === 'detail' && await applyHeaderStatusFilter(doc, runId)) return true;
+    if (ctx === 'detail' && await applyHeaderStatusFilter(doc, runId, filterCtx)) return true;
 
     const ctrl = [...doc.querySelectorAll('a,button,label,input[type="checkbox"],.el-tabs__item,[class*="tab"]')]
       .find((el) => visible(el) && !el.closest('tr,tbody,.el-table') &&
@@ -1515,6 +1528,12 @@
   }
   async function handleForm(doc, runId) {
     if (state.phase === 'leaving' && isNavLocked()) return;
+    if (state.filterDoneCtx) {
+      state.filterDoneCtx = '';
+      state.filterDoneAt = 0;
+      lastFilterTriedKey = '';
+      saveState();
+    }
 
     const formKey = getFormKey(doc);
     if (state.completedFormKeys.includes(formKey)) {
@@ -1673,6 +1692,7 @@
     if (state.qKey) rememberRow(state.qKey);
     state.qKey = ''; state.pendingRowKey = '';
     state.walkCtx = ''; state.walkPages = [];
+    state.filterDoneCtx = ''; state.filterDoneAt = 0; lastFilterTriedKey = '';
     state.emptyScans = 0; state.verifyReloaded = false;
     state.phase = 'leaving';
     markProgress(`本份问卷已处理完，返回问卷列表继续检查（累计 ${state.completed} 条）`, 'leaving');
@@ -1774,9 +1794,7 @@
     pendingRoute = false;
     state.lastRouteAt = nowMs();
     const runId = state.runId;
-    const prevType = lastPage?.type;
     const p = detectPage();
-    if (prevType !== p.type) lastFilterTriedKey = '';
     lastPage = p;
     rowCacheEpoch++;
     log('处理页面', p.type, p.url, 'runId=', runId);
