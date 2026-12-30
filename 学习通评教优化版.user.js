@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         学习通评教
 // @namespace    https://local.tools/chaoxing-eval
-// @version      3.8.2
-// @description  学习通评教：处理原生和网页弹窗，支持框架页面识别，并分别统计提交、跳过和待复核。
+// @version      4.1.1
+// @description  学习通评教：高延迟耐受、重复教师课程行精确识别、自动筛选未评、自动翻页续评、防提交后重复跳转碰撞，支持一键启动自动检测登录并开始评教。
 // @author       local
 // @match        *://*.chaoxing.com/*
 // @run-at       document-start
@@ -14,13 +14,19 @@
   'use strict';
 
   // 每个页面世界只安装一次，重复注入不会叠加计时器、弹窗包装或面板。
-  const RUNTIME_KEY = '__cqEvalRuntimeV382__';
-  const BRIDGE_KEY = '__cqEvalDialogsV382__';
-  const FRAME_READY_TYPE = 'cq-eval-controller-ready-v382';
+  const RUNTIME_KEY = '__cqEvalRuntimeV410__';
+  const BRIDGE_KEY = '__cqEvalDialogsV410__';
+  const FRAME_READY_TYPE = 'cq-eval-controller-ready-v410';
+  const AUTOSTART_MSG_TYPE = 'cq-eval-autostart-v410';
+  const AUTOSTART_ACK_TYPE = 'cq-eval-autostart-ack-v410';
+  const AUTOSTART_LS_KEY = 'cq_eval_autostart_pending_v4';
+  const AUTOSTART_TTL_MS = 15 * 60 * 1000;
+
   if (window[RUNTIME_KEY]) return;
   const runtime = { controller: false, ready: false };
   Object.defineProperty(window, RUNTIME_KEY, { value: runtime, configurable: true });
   installNativeDialogBridge(window);
+
   // 父页注入过脚本不代表完成了启动。它可能已将控制权交给子页。
   function parentControlsFrame() {
     try {
@@ -34,26 +40,31 @@
   const CFG = {
     score: 20,                 // 固定分模式下填的分
     scoreMode: 'fixed',        // 'fixed' 固定分 | 'max' 按 maxscore 满分 | 'jitter' 微扰
-    jitter: [0, -1, -2, 0, -1],// 有些学校禁止所有指标同分，见文末说明
+    jitter: [0, -1, -2, 0, -1],// 有些学校禁止所有指标同分
     comment: '老师授课认真负责，教学内容清晰，课堂互动良好，收获很大。',
     fillComment: true,         // 超星多数问卷「评语/主观建议」是必填项
-    autoFilter: true,          // 自动点「只看未评」/选中「未评」筛选项
+    autoFilter: true,          // 自动点「只看未评」或表头「评价状态 -> 未评」
     cacheBust: true,           // 返回列表时加随机参数，避免状态缓存
     dryRunDefault: false,
     debug: false,
-    waitAfterFill: 120,
-    domLoadTimeout: 18000,
-    submitTimeout: 35000,
-    clickNavTimeout: 15000,
-    nextPageTimeout: 18000,
-    stallTimeout: 120000,
-    idleRescan: 1200,          // 空闲时主动重扫，解决异步渲染/晚加载的行
+    // 高延迟网络耐受参数（学校评教高峰期单次跳转/提交常耗时 5~30 秒）
+    waitAfterFill: 180,
+    domLoadTimeout: 45000,
+    submitTimeout: 90000,
+    clickNavTimeout: 45000,
+    nextPageTimeout: 40000,
+    filterLoadTimeout: 25000,
+    autoRedirectWait: 8000,    // 提交成功后等待站点自身跳转的宽限期，避免与脚本返回冲突
+    navGraceTimeout: 25000,    // 导航在途锁，防止高延迟下看门狗重复触发返回或点击
+    stallTimeout: 240000,      // 4 分钟无进展才触发卡死恢复
+    dialogScopeTtl: 120000,    // 原生弹窗桥接单次续期时长，防后台标签页节流导致过期
+    idleRescan: 1800,          // 空闲时主动重扫，解决异步渲染/晚加载的行
     emptyConfirmScans: 2,      // 刷新复核后，再连续 N 次空扫描才判定完成
-    poll: 100,
+    poll: 120,
     dialogPoll: 80,
-    domSettleDelay: 120,
-    filterSettleDelay: 250,
-    navSettleDelay: 100,
+    domSettleDelay: 180,
+    filterSettleDelay: 400,
+    navSettleDelay: 150,
     siteAdapter: {
       baseHost: 'i.chaoxing.com',
       basePath: /^\/base(?:\/|$)/,
@@ -62,16 +73,17 @@
     },
   };
 
-  // 真实页面选择器（第三方的公开脚本与高校手册核对过），后面是兜底
+  // 真实页面选择器（含 Element UI / Layui / 超星新版评教页），后面是兜底
   const SEL = {
-    row: '.el-table__row, .el-table__body tbody tr, .el-table__body tr, table tbody tr, [class*="list-item"]',
+    row: '.el-table__body-wrapper tbody tr, .el-table__row, .el-table__body tbody tr, .el-table__body tr, table tbody tr, [class*="list-item"]',
     statusTag: '.d_submit_tag, [class*="submit_tag"], .el-tag, .el-tag--success, .el-tag--info, [class*="status-tag"]',
     action: 'a.d_button_text, .d_table_btns > a, .el-link, .el-button--text, a, button, [role="button"], input[type="button"], [onclick]',
     score: 'input.dafen, input.blueInp.dafen, input[maxscore], input[max], input.blueInp',
     submit: 'a[onclick*="save(2)"], #submitButton, button#submitButton',
     confirm: '.layui-layer-btn0, .el-message-box__btns .el-button--primary, [role="dialog"] .ant-btn-primary',
-    back: 'a.d_back',
+    back: 'a.d_back, .d_back, [class*="back-btn"], [class*="go-back"]',
     pagination: '.el-pagination, .el-pagination__rightwrapper, .layui-laypage, .ant-pagination, .ivu-page, .pagination, [class*="pagination"], [class*="pager"]',
+    loading: '.el-loading-mask, .layui-layer-loading, .ant-spin-spinning, .el-icon-loading, [class*="loading-mask"], [class*="loading-overlay"]',
   };
 
   const EVAL_LABELS = [
@@ -93,29 +105,33 @@
     validationError: /不能提交|无法提交|提交失败|失败|错误|异常|未完成|请完成|请填写|请评分|请评价|必须|必填|不能为空|请选择|请输入|至少|超出|不可用/,
   };
 
-  const TAG = '[评教助手v3.8]';
-  const STORE_KEY = 'cq_eval_state_v3';
-  const LOCK_KEY = 'cq_eval_leader_v3';
+  const TAG = '[评教助手v4.1]';
+  const STORE_KEY = 'cq_eval_state_v4';
+  const LOCK_KEY = 'cq_eval_leader_v4';
   const MAX_ROW_RECORDS = 3000;
   const MAX_STORAGE_CHARS = 1000000;
   const FRAME_ID = Math.random().toString(36).slice(2) + ':' + Date.now();
-  const PANEL_ID = 'cq-eval-panel-v3';
-  const STATUS_ID = 'cq-eval-status-v3';
-  const COUNT_ID = 'cq-eval-count-v3';
-  const DRY_ID = 'cq-eval-dry-v3';
-  const DEBUG_ID = 'cq-eval-debug-v3';
-  const GO_ID = 'cq-eval-go-v3';
-  const STOP_ID = 'cq-eval-stop-v3';
-  const SCAN_ID = 'cq-eval-scan-v3';
-  const RESET_ID = 'cq-eval-reset-v3';
+  const PANEL_ID = 'cq-eval-panel-v4';
+  const STATUS_ID = 'cq-eval-status-v4';
+  const COUNT_ID = 'cq-eval-count-v4';
+  const DRY_ID = 'cq-eval-dry-v4';
+  const DEBUG_ID = 'cq-eval-debug-v4';
+  const GO_ID = 'cq-eval-go-v4';
+  const STOP_ID = 'cq-eval-stop-v4';
+  const SCAN_ID = 'cq-eval-scan-v4';
+  const RESET_ID = 'cq-eval-reset-v4';
 
   const DEFAULT_STATE = {
     active: false, runId: 0, status: 'idle', message: '待启动', phase: 'idle',
-    dryRun: false, completed: 0, rowRecords: {}, completedKeys: [], doneRows: [], skippedRows: [], unconfirmed: [],
+    dryRun: false, completed: 0,
+    rowRecords: {},
+    completedFormKeys: [],
+    completedKeys: [], doneRows: [], skippedRows: [], unconfirmed: [],
     currentKey: '', pendingKey: '', pendingRowKey: '', qKey: '',
     returnUrl: '', mainListUrl: '', mainListPage: 1, pageCursor: 1,
-    walkCtx: '', walkPages: [], filterApplied: [],
+    walkCtx: '', walkPages: [],
     emptyScans: 0, verifyReloaded: false, unknownCount: 0,
+    filterDoneCtx: '', filterDoneAt: 0,
     submitEvidence: null,
     startedAt: 0, lastProgressAt: 0, lastRouteAt: 0, lastCompactAt: 0,
   };
@@ -126,6 +142,80 @@
   let debugOn = CFG.debug;
   const dlog = (...a) => { if (debugOn) console.log(TAG, '[debug]', ...a); };
   const arr = (v) => (Array.isArray(v) ? v : []);
+
+  /* ==================== 自动启动 / 登录检测 ==================== */
+  function hasAutostartParam() {
+    try {
+      const u = new URL(location.href);
+      if (u.searchParams.get('cq_autostart') === '1') return true;
+      const refer = u.searchParams.get('refer') || '';
+      if (refer && /cq_autostart=1/.test(decodeURIComponent(refer))) return true;
+    } catch (e) {}
+    return false;
+  }
+  function markAutostartPending() {
+    try { localStorage.setItem(AUTOSTART_LS_KEY, String(nowMs() + AUTOSTART_TTL_MS)); } catch (e) {}
+  }
+  function hasAutostartPending() {
+    try {
+      const until = Number(localStorage.getItem(AUTOSTART_LS_KEY) || 0);
+      return until > nowMs();
+    } catch (e) { return false; }
+  }
+  function clearAutostartPending() {
+    try { localStorage.removeItem(AUTOSTART_LS_KEY); } catch (e) {}
+  }
+  function isLoginPage() {
+    if (/^passport/i.test(location.hostname)) return true;
+    if (/\/login\b/i.test(location.pathname) && document.querySelector('input[type="password"]')) return true;
+    return false;
+  }
+  function showLoginWaitBanner() {
+    if (!document.body || document.getElementById('cq-eval-login-banner')) return;
+    const banner = document.createElement('div');
+    banner.id = 'cq-eval-login-banner';
+    banner.style.cssText =
+      'position:fixed;right:18px;bottom:18px;z-index:2147483647;max-width:320px;padding:12px 15px;' +
+      'background:#0f172a;color:#f8fafc;border-radius:12px;box-shadow:0 8px 24px rgba(15,23,42,.28);' +
+      'font:13px/1.5 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;';
+    banner.innerHTML =
+      '<div style="font-weight:600;margin-bottom:4px;color:#34d399;">评教助手 · 等待登录</div>' +
+      '<div>检测到您尚未登录学习通，请完成登录。登录成功后将自动进入评价并开始评教。</div>';
+    document.body.appendChild(banner);
+  }
+  function findSidebarEvalMenu() {
+    const candidates = [...document.querySelectorAll('a, li, div, span, button')].filter((el) => {
+      if (!visible(el) || el.closest(`#${PANEL_ID}`)) return false;
+      const r = el.getBoundingClientRect();
+      if (r.left > 260 || r.width > 240 || r.height > 80) return false;
+      const t = text(el).replace(/\s+/g, '');
+      return t === '评价' || t === '教学评价' || t === '评教';
+    });
+    candidates.sort((a, b) => a.children.length - b.children.length);
+    return candidates[0] || null;
+  }
+  async function runBaseAutostart() {
+    clearAutostartPending();
+    log('检测到自动启动信号，等待左侧菜单「评价」加载并自动点击');
+    const menu = await waitForValue(() => findSidebarEvalMenu(), 20000);
+    if (menu) {
+      log('自动点击左侧菜单：', text(menu));
+      realClick(menu);
+    }
+    let acked = false;
+    const onAck = (event) => {
+      if (event.data?.type === AUTOSTART_ACK_TYPE) acked = true;
+    };
+    window.addEventListener('message', onAck);
+    const deadline = nowMs() + 30000;
+    while (!acked && nowMs() < deadline) {
+      for (const frame of document.querySelectorAll('iframe')) {
+        try { frame.contentWindow?.postMessage({ type: AUTOSTART_MSG_TYPE }, '*'); } catch (e) {}
+      }
+      await sleep(500);
+    }
+    window.removeEventListener('message', onAck);
+  }
 
   function normalizeRecordTable(saved) {
     const out = Object.create(null);
@@ -142,7 +232,7 @@
     target.doneRows = entries.filter(([, r]) => r.status === 'done').map(([key]) => key);
     target.skippedRows = entries.filter(([, r]) => r.status === 'skipped').map(([key]) => key);
     target.unconfirmed = entries.filter(([, r]) => r.status === 'unconfirmed').map(([key]) => key);
-    target.completed = Math.max(Number(target.completed) || 0, target.completedKeys.length);
+    target.completed = Math.max(Number(target.completed) || 0, target.completedFormKeys.length, target.completedKeys.length);
     return target;
   }
   function migrateLegacyRowViews(target, legacy) {
@@ -165,7 +255,6 @@
   }
 
   function freshState(overrides = {}) {
-    // 每轮创建独立数组，避免清理或再次启动时复用上一轮的记录。
     const s = { ...DEFAULT_STATE, ...overrides };
     for (const key of Object.keys(DEFAULT_STATE)) {
       if (Array.isArray(DEFAULT_STATE[key])) s[key] = arr(overrides[key]).slice(-MAX_ROW_RECORDS);
@@ -194,15 +283,36 @@
   let leader = false;
   let domObserverTimer = null;
   let shellFallback = false;
+  let shellFallbackTimer = null;
   let childReadyResolver = null;
   let lastPage = { type: 'other', doc: document, url: location.href };
   let rowCacheEpoch = 0;
   const rowCache = new WeakMap();
+  let lastFilterTriedKey = '';
+  let headerFilterUnavailable = false;
+  let navLockUntil = 0;
+  let autostartConsumed = false;
   let storageWarning = '';
+
+  function setNavLock(ms = CFG.navGraceTimeout) {
+    navLockUntil = Math.max(navLockUntil, nowMs() + ms);
+  }
+  function clearNavLock() {
+    navLockUntil = 0;
+  }
+  function isNavLocked() {
+    return nowMs() < navLockUntil;
+  }
 
   function isBaseShell() {
     return window === window.top && location.hostname === CFG.siteAdapter.baseHost &&
-      CFG.siteAdapter.basePath.test(location.pathname) && !!document.querySelector('iframe');
+      CFG.siteAdapter.basePath.test(location.pathname);
+  }
+  function hasEvalIframe() {
+    return [...document.querySelectorAll('iframe')].some((f) => {
+      const src = String(f.getAttribute('src') || '');
+      return /newes\.chaoxing\.com|evaluate|questionnaire/i.test(src);
+    });
   }
   function childControlsPage(page) {
     if (page.doc === document) return false;
@@ -223,14 +333,26 @@
   if (window === window.top) {
     window.addEventListener('message', (event) => {
       if (event.data?.type !== FRAME_READY_TYPE) return;
-      window.__cqEvalChildReadyV38__ = true;
+      window.__cqEvalChildReadyV41__ = true;
+      clearTimeout(shellFallbackTimer);
       childReadyResolver?.();
-      if (shellFallback && !state.active) {
+      if (shellFallback) {
         shellFallback = false;
-        runtime.controller = false;
-        runtime.ready = false;
-        document.getElementById(PANEL_ID)?.remove();
+        if (!state.active) {
+          runtime.controller = false;
+          runtime.ready = false;
+          document.getElementById(PANEL_ID)?.remove();
+        }
       }
+    });
+  } else {
+    window.addEventListener('message', (event) => {
+      if (event.data?.type !== AUTOSTART_MSG_TYPE) return;
+      try { event.source?.postMessage({ type: AUTOSTART_ACK_TYPE }, '*'); } catch (e) {}
+      if (autostartConsumed || state.active || state.status === 'complete') return;
+      autostartConsumed = true;
+      log('收到父页自动启动指令，开始自动评教');
+      startRun(false);
     });
   }
 
@@ -299,7 +421,7 @@
     state.lastProgressAt = nowMs();
     saveState(); render();
   }
-  function noteAction() {           // 每次真正做了动作，就作废之前的"空扫描/复核"结论
+  function noteAction() {
     state.emptyScans = 0;
     state.verifyReloaded = false;
     state.lastProgressAt = nowMs();
@@ -309,12 +431,15 @@
     cancelEntry?.();
     const prev = loadState();
     disarmDialogAutoConfirm();
+    clearNavLock();
     clearTimeout(routeTimer);
     clearTimeout(domObserverTimer);
     routeSequence++;
     busyToken = 0;
     pendingRoute = false;
     lastDialogError = '';
+    lastFilterTriedKey = '';
+    headerFilterUnavailable = false;
     forceLead();
     state = freshState({
       runId: (prev.runId || 0) + 1,
@@ -336,6 +461,7 @@
   function stopRun(message) {
     cancelEntry?.();
     disarmDialogAutoConfirm();
+    clearNavLock();
     state.active = false;
     state.runId = state.runId + 1;
     routeSequence++;
@@ -350,12 +476,14 @@
   }
   function finishRun(message) {
     disarmDialogAutoConfirm();
+    clearNavLock();
     state.active = false; state.status = 'complete'; state.phase = 'complete';
     state.message = message; state.pendingKey = ''; state.pendingRowKey = '';
     saveState(); render(); log('任务完成', message);
   }
   function failRun(message) {
     disarmDialogAutoConfirm();
+    clearNavLock();
     state.active = false; state.status = 'error'; state.phase = 'error';
     state.message = message; state.pendingKey = ''; state.pendingRowKey = '';
     saveState(); render(); console.error(TAG, message);
@@ -371,32 +499,42 @@
   }
   function resetTransientBeforeEntry() {
     disarmDialogAutoConfirm();
+    clearNavLock();
     lastDialogError = '';
     state.currentKey = '';
     state.pendingKey = '';
     state.pendingRowKey = '';
     state.unknownCount = 0;
     state.status = 'running';
-    state.message = '已清理上一份评价的临时状态，准备进入下一份';
+    state.message = '准备进入下一份评价';
     state.lastProgressAt = nowMs();
   }
   function finishDryRun(filled) {
     disarmDialogAutoConfirm();
+    clearNavLock();
     state.active = false; state.status = 'dry'; state.phase = 'dry';
     state.message = `试运行完成：已填 ${filled} 道打分题，未提交`;
     saveState(); render();
   }
-  function recordCompleted(key) {
-    if (!key) return;
-    const wasCompleted = state.rowRecords[key]?.status === 'completed';
-    state.rowRecords[key] = { status: 'completed', at: nowMs(), reason: '提交已确认' };
-    if (!wasCompleted) state.completed++;
+  function recordCompletedForm(formKey, rowKeyVal) {
+    let added = false;
+    if (formKey && !state.completedFormKeys.includes(formKey)) {
+      state.completedFormKeys.push(formKey);
+      state.completedFormKeys = state.completedFormKeys.slice(-MAX_ROW_RECORDS);
+      added = true;
+    }
+    if (rowKeyVal) {
+      const wasCompleted = state.rowRecords[rowKeyVal]?.status === 'completed';
+      state.rowRecords[rowKeyVal] = { status: 'completed', at: nowMs(), reason: '提交已确认' };
+      if (!wasCompleted && !added) added = true;
+    }
+    if (added) state.completed++;
     trimRecordTable(state);
     deriveRowViews(state);
   }
-  function recordUnconfirmed(key) {
+  function recordUnconfirmed(key, reason = '结果待复核') {
     if (!key) return;
-    state.rowRecords[key] = { status: 'unconfirmed', at: nowMs(), reason: '结果待复核' };
+    state.rowRecords[key] = { status: 'unconfirmed', at: nowMs(), reason: String(reason).slice(0, 120) };
     trimRecordTable(state);
     deriveRowViews(state);
   }
@@ -467,6 +605,13 @@
     if (p && (p.disabled || p.getAttribute('aria-disabled') === 'true' || bad.test(clsOf(p)))) return true;
     return false;
   }
+  function isPageLoading(doc) {
+    const d = doc || document;
+    for (const el of d.querySelectorAll(SEL.loading)) {
+      if (!el.closest(`#${PANEL_ID}`) && visible(el)) return true;
+    }
+    return false;
+  }
   function looksBlue(el) {
     if (!el) return false;
     try {
@@ -501,13 +646,12 @@
     el.click();
     return true;
   }
-  // 保留站点绑定的点击校验，退出本次尝试时恢复窗口和链接属性。
   function clickSameTab(el) {
     const win = pageWin(el.ownerDocument);
     const link = el.closest('a');
     const target = link?.getAttribute('target');
     const original = win.open;
-    const openHere = url => { if (url) win.location.assign(String(url)); return null; };
+    const openHere = (url) => { if (url) win.location.assign(String(url)); return null; };
     if (target) link.setAttribute('target', '_self');
     try { win.open = openHere; } catch (e) { dlog(e); }
     const restore = () => {
@@ -520,7 +664,7 @@
   function normUrl(u) {
     try {
       const x = new URL(u, location.href);
-      ['_', '_cq', 't', 'timestamp', 'rnd', 'random'].forEach((k) => x.searchParams.delete(k));
+      ['_', '_cq', 't', 'timestamp', 'rnd', 'random', 'cq_autostart'].forEach((k) => x.searchParams.delete(k));
       x.hash = '';
       return x.origin + x.pathname + x.search;
     } catch (e) { return String(u || '').split('#')[0]; }
@@ -588,18 +732,7 @@
       .map((i) => `${i.name}=${i.value}`)
       .filter((s) => /alreadyId|grantId|questionnaireId/i.test(s)).sort();
     if (hidden.length) return 'f:' + hidden.join('&');
-    return 'f:' + normUrl(url);   // 已去掉 hash 与时间戳，重载后仍一致
-  }
-  function legacyRowKey(row) {
-    // 教师、课程和问卷 ID 可能相同。保留教学班、上课及发放时间，忽略评分和操作变化。
-    const cells = row.cells ? [...row.cells] : [];
-    const identity = cells.length >= 11 ? cells.slice(0, 7) : cells.slice(0, -1);
-    const label = identity.length ? identity.map(text).join('|') : text(row);
-    const ids = [row, ...row.querySelectorAll('a[href], [onclick], [data-id], [data-key]')]
-      .flatMap(el => [el.getAttribute('data-id'), el.getAttribute('data-key'),
-        el.getAttribute('onclick'), el.getAttribute('href')])
-      .filter(v => v && !/^(#|javascript:;?|javascript:void\(0\);?)$/i.test(v));
-    return JSON.stringify([label.replace(/\s+/g, ''), ...new Set(ids)]);
+    return 'f:' + normUrl(url);
   }
   function shortHash(value) {
     let left = 0x811c9dc5;
@@ -611,14 +744,48 @@
     }
     return left.toString(16).padStart(8, '0') + right.toString(16).padStart(8, '0');
   }
-  function rowKey(row) { return 'r:' + shortHash(legacyRowKey(row)); }
-  function entryKey(row, kind) {
-    const scope = kind === 'list' ? 'list' : 'detail:' + (state.qKey || row.ownerDocument.location.pathname);
-    return scope + '|' + rowKey(row);
+  function extractRowUniqueId(row, rowIndex) {
+    const ids = [row, ...row.querySelectorAll('a[href], [onclick], [data-id], [data-key], [data-row-key]')]
+      .flatMap((el) => [
+        el.getAttribute('data-id'), el.getAttribute('data-key'), el.getAttribute('data-row-key'),
+        el.getAttribute('onclick'), el.getAttribute('href'),
+      ])
+      .filter((v) => v && !/^(#|javascript:;?|javascript:void\(0\);?)$/i.test(v));
+    if (ids.length) return 'dom:' + shortHash(JSON.stringify([...new Set(ids)]));
+
+    try {
+      const elTable = row.closest('.el-table');
+      const tableVm = elTable && (elTable.__vue__ || elTable.__vueParentComponent?.ctx);
+      const rowData = tableVm?.data?.[rowIndex] || row.__vue__?.row || row.__vnode?.props?.row;
+      if (rowData && typeof rowData === 'object') {
+        const uniq = ['alreadyId', 'grantId', 'evalId', 'recordId', 'detailId', 'id']
+          .map((k) => rowData[k]).filter((v) => v !== undefined && v !== null && v !== '');
+        if (uniq.length) return 'vue:' + uniq.join(':');
+      }
+    } catch (e) {}
+    return '';
   }
-  function legacyEntryKey(row, kind) {
-    const scope = kind === 'list' ? 'list' : 'detail:' + (state.qKey || row.ownerDocument.location.pathname);
-    return scope + '|' + legacyRowKey(row);
+  function stableRowText(row) {
+    const cells = row.cells ? [...row.cells] : [];
+    if (!cells.length) return text(row).replace(/\s+/g, '');
+    const table = row.closest('.el-table') || row.closest('table');
+    const headers = table ? [...table.querySelectorAll('thead th, .el-table__header th')].map(text) : [];
+    const volatileHeader = /评价时间|评分|评价状态|提交状态|提交数量|操作|发放时间/;
+    let kept;
+    if (headers.length >= cells.length) {
+      kept = cells.filter((_, i) => !volatileHeader.test(headers[i] || ''));
+    } else {
+      kept = cells.slice(0, Math.max(1, cells.length - 3));
+    }
+    const base = (kept.length ? kept : cells.slice(0, -1)).map(text).join('|');
+    return base.replace(/\s+/g, '');
+  }
+  function entryKeyForRow(row, kind, rowIndex, occurrenceIndex, pageNum) {
+    const scope = kind === 'list' ? 'list' : 'detail:' + (state.qKey || row.ownerDocument?.location?.pathname || location.pathname || '');
+    const uniq = extractRowUniqueId(row, rowIndex);
+    if (uniq) return `${scope}|${uniq}`;
+    const baseHash = shortHash(stableRowText(row));
+    return `${scope}|r:${baseHash}@p${pageNum || 1}#${occurrenceIndex || 0}`;
   }
   function inferRowsFromActions(doc) {
     const rows = [];
@@ -642,28 +809,28 @@
   function dataRows(doc) {
     const cached = rowCache.get(doc);
     if (cached?.epoch === rowCacheEpoch && nowMs() - cached.at < 80) return cached.rows;
-    const all = [...doc.querySelectorAll(SEL.row), ...inferRowsFromActions(doc)].filter(
+
+    let candidates = [...doc.querySelectorAll('.el-table__body-wrapper tbody tr')].filter(
       (el) => visible(el) && !el.closest(`#${PANEL_ID}`)
     );
-    const outer = all.filter((r) => {
+    if (!candidates.length) {
+      candidates = [...doc.querySelectorAll(SEL.row), ...inferRowsFromActions(doc)].filter(
+        (el) => visible(el) && !el.closest(`#${PANEL_ID}`) && !el.closest('.el-table__fixed, .el-table__fixed-right')
+      );
+    }
+    const uniqueNodes = [...new Set(candidates)];
+    const outer = uniqueNodes.filter((r) => {
       if (r.querySelector('th')) return false;
       const t = text(r);
       if (!t) return false;
       if (/教师姓名/.test(t) && /操作/.test(t)) return false;
-      if (/问卷(名称|标题)/.test(t) && /操作/.test(t)) return false;
-      return !all.some((o) => o !== r && r.contains(o));
+      if (/问卷(名称|标题)|评价表/.test(t) && /操作/.test(t)) return false;
+      return !uniqueNodes.some((o) => o !== r && r.contains(o));
     });
-    const seen = new Set(), out = [];
-    for (const r of outer) {                    // Element UI 固定列会克隆行，按 key 去重
-      const k = rowKey(r);
-      if (seen.has(k)) continue;
-      seen.add(k); out.push(r);
-    }
-    rowCache.set(doc, { epoch: rowCacheEpoch, at: nowMs(), rows: out });
-    return out;
+    rowCache.set(doc, { epoch: rowCacheEpoch, at: nowMs(), rows: outer });
+    return outer;
   }
   function rowStatus(row) {
-    // 真实页面：.d_submit_tag 带 green = 已完成；其余（未提交/草稿/未评价/进行中）都算待评
     const tag = row.querySelector(SEL.statusTag);
     if (tag) {
       const cls = String(tag.className && tag.className.baseVal !== undefined ? tag.className.baseVal : tag.className || '');
@@ -674,21 +841,19 @@
     }
     const actions = [...row.querySelectorAll('a,button')].map(text).join(' ');
     const t = text(row);
-    if (/未评|待评|未完成|进行中|未提交|待评价/.test(t) && !/已评价|已完成|已提交/.test(t)) return 'pending';
+    if (/未评|待评|未完成|进行中|未提交|待评价|暂存/.test(t) && !/已评价|已完成|已提交/.test(t)) return 'pending';
     if (/已评|已完成|已提交/.test(t) && !/未评|待评|未提交/.test(t)) return 'done';
     return /查看详情|评价|评教|待评价/.test(actions) ? 'pending' : 'unknown';
   }
-  function findRowAction(row, labels) {
-    const scope = row.querySelector('.d_table_btns') || row;
+  function findRowActionInScope(scope, labels) {
     const wanted = labels.map((s) => s.replace(/\s+/g, ' ').trim());
     const exact = [], fuzzy = [];
     for (const el of scope.querySelectorAll(SEL.action)) {
       if (!visible(el) || el.closest(`#${PANEL_ID}`) || isDisabled(el)) continue;
       const lb = elementLabel(el);
       if (!lb) continue;
-      // 「已评价」「暂时保存」等不是入口
-      if (/^(已评|已评价|已完成|已提交|已评教|取消|关闭|返回|暂时保存|导出|下载)/.test(lb)) continue;
-      if (el.matches(SEL.statusTag) || /^(未评|未评价|待评)$/.test(lb)) continue;
+      if (/^(已评|已评价|已完成|已提交|已评教|取消|关闭|返回|暂时保存|撤销|导出|下载)/.test(lb)) continue;
+      if (el.matches(SEL.statusTag) || /^(未评|未评价|待评|暂存)$/.test(lb)) continue;
       if (wanted.includes(lb)) exact.push(el);
       else if (lb.length <= 14 && wanted.some((w) => lb.includes(w))) fuzzy.push(el);
     }
@@ -702,22 +867,45 @@
     pool.sort((a, b) => rank(b) - rank(a));
     return pool[0];
   }
+  function findRowAction(doc, row, rowIndex, labels) {
+    const direct = findRowActionInScope(row.querySelector('.d_table_btns') || row, labels);
+    if (direct) return direct;
+    const table = row.closest('.el-table');
+    if (table) {
+      const fixedRow = table.querySelectorAll('.el-table__fixed-right tbody tr')[rowIndex];
+      if (fixedRow && visible(fixedRow)) {
+        const fixedBtn = findRowActionInScope(fixedRow, labels);
+        if (fixedBtn) return fixedBtn;
+      }
+    }
+    return null;
+  }
   function nextEntry(doc, kind) {
     const labels = kind === 'list' ? LIST_LABELS : EVAL_LABELS;
-    const excluded = new Set([
-      ...state.completedKeys, ...state.doneRows, ...state.skippedRows, ...state.unconfirmed,
-    ]);
-    for (const row of dataRows(doc)) {
-      const key = entryKey(row, kind);
-      const legacyKey = legacyEntryKey(row, kind);
-      if (excluded.has(key) || excluded.has(legacyKey) || rowStatus(row) === 'done') continue;
+    const pageNum = pageInfo(doc).page;
+    const skippedOrFailed = new Set([...state.skippedRows, ...state.unconfirmed]);
+    const listDone = new Set([...state.completedKeys, ...state.doneRows]);
+    const rows = dataRows(doc);
+    const seenBaseCounts = new Map();
+
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const baseSig = stableRowText(row);
+      const occ = seenBaseCounts.get(baseSig) || 0;
+      seenBaseCounts.set(baseSig, occ + 1);
+
+      const key = entryKeyForRow(row, kind, i, occ, pageNum);
+      if (rowStatus(row) === 'done') continue;
+      if (skippedOrFailed.has(key)) continue;
+      if (kind === 'list' && listDone.has(key)) continue;
+
       if (isClosedText(text(row)) || /^(已过期|已截止|已结束|已关闭|已超期)$/.test(text(row.querySelector(SEL.statusTag)))) {
         recordSkipped(key, '列表行已标记为关闭或过期');
         continue;
       }
-      const button = findRowAction(row, labels);
+      const button = findRowAction(doc, row, i, labels);
       if (button) return { key, button };
-      if (rowStatus(row) === 'pending') recordUnconfirmed(key);
+      if (rowStatus(row) === 'pending') recordUnconfirmed(key, '未找到该行的评价入口按钮');
     }
     return null;
   }
@@ -737,23 +925,28 @@
     return (exact.length ? exact : fuzzy)[0] || null;
   }
   function rowsReady(doc) {
+    if (isPageLoading(doc)) return false;
     if (dataRows(doc).length) return true;
+    if (doc.querySelector('.el-table__empty-block, .el-table__empty-text')) return true;
     const t = bodyText(doc);
-    return /暂无数据|没有数据|无数据|暂无记录/.test(t) && !/加载中|loading/i.test(t);
+    return /暂无数据|没有数据|无数据|暂无记录|共\s*0\s*条/.test(t) && !/加载中|loading/i.test(t);
   }
   function rowSignature(doc) {
-    return dataRows(doc).slice(0, 6).map((r) => text(r).slice(0, 120)).join('||');
+    const rows = dataRows(doc);
+    const totalMatch = bodyText(doc).match(/共\s*(\d+)\s*条/);
+    return (totalMatch ? totalMatch[1] : '') + '|' + rows.length + '|' +
+      rows.slice(0, 6).map((r) => text(r).slice(0, 120)).join('||');
   }
   async function waitRows(doc, runId) {
     const ok = await waitFor(() => rowsReady(doc), CFG.domLoadTimeout);
     if (!ok) {
       if (isLive(runId)) {
-        warnRun('表格仍在加载或页面正在切换，稍后自动重试', 'waiting-table');
+        warnRun('表格仍在加载或网络较慢，稍后自动重试', 'waiting-table');
         routeSoon(CFG.idleRescan);
       }
       return false;
     }
-    await sleep(CFG.domSettleDelay);   // 等 Vue/layui 把行渲染稳定
+    await sleep(CFG.domSettleDelay);
     return isLive(runId);
   }
   function dumpRows(doc, rows) {
@@ -768,13 +961,60 @@
   }
 
   /* ==================== 筛选 / 分页 ==================== */
+  function isPendingFilterActive(doc) {
+    const headers = [...doc.querySelectorAll('thead th, .el-table__header th, th, [class*="table-header"]')].filter(visible);
+    if (headers.some((th) => /评价状态|提交状态/.test(text(th)) && /未评|待评|未完成/.test(text(th)))) return true;
+    const sel = [...doc.querySelectorAll('select')].find((s) => visible(s) && /未评|未完成|待评/.test(s.options[s.selectedIndex]?.text || ''));
+    if (sel) return true;
+    const rows = dataRows(doc);
+    if (rows.length > 0 && rows.every((r) => rowStatus(r) === 'pending')) return true;
+    return false;
+  }
+  function markFilterAttempted(filterCtx) {
+    state.filterDoneCtx = filterCtx;
+    state.filterDoneAt = nowMs();
+    saveState();
+  }
+  async function applyHeaderStatusFilter(doc, runId, filterCtx) {
+    if (headerFilterUnavailable) return false;
+    const statusHeader = [...doc.querySelectorAll('thead th, .el-table__header th, th')]
+      .find((th) => visible(th) && /评价状态|提交状态/.test(text(th)));
+    if (!statusHeader) return false;
+    const trigger = statusHeader.querySelector('.el-dropdown-link, .el-table__column-filter-trigger, [class*="dropdown"], [class*="filter"], .cell, span, div') || statusHeader;
+    const beforeSig = rowSignature(doc);
+    log('尝试打开表头「评价状态」下拉筛选');
+    realClick(trigger);
+    const option = await waitForValue(() => {
+      if (!isLive(runId)) return null;
+      return [...doc.querySelectorAll('li, .el-dropdown-menu__item, .el-table-filter__list-item, [role="menuitem"], a, div, span')]
+        .find((el) => visible(el) && !el.closest(`#${PANEL_ID}, tbody, thead`) &&
+          /^(未评|未评价|待评|待评价|未完成)$/.test(text(el).replace(/\s/g, '')));
+    }, 2500);
+    if (!option || !isLive(runId)) {
+      if (isLive(runId)) headerFilterUnavailable = true;
+      return false;
+    }
+    markFilterAttempted(filterCtx);
+    log('表头筛选切换到：', text(option));
+    realClick(option);
+    await sleep(CFG.filterSettleDelay);
+    await waitFor(() => !isPageLoading(doc) && (isPendingFilterActive(doc) || rowSignature(doc) !== beforeSig || rowsReady(doc)), CFG.filterLoadTimeout);
+    await sleep(CFG.domSettleDelay);
+    if (isLive(runId)) routeSoon(100);
+    return true;
+  }
   async function ensurePendingFilter(doc, ctx, runId) {
     if (!CFG.autoFilter || !isLive(runId)) return false;
-    const tag = ctx + '|' + normUrl(doc.URL);
-    if (state.filterApplied.includes(tag)) return false;
-    state.filterApplied.push(tag);
-    state.filterApplied = state.filterApplied.slice(-60);
-    saveState();
+    if (isPendingFilterActive(doc)) return false;
+    const filterCtx = ctx + '|' + (state.qKey || 'root');
+    if (state.filterDoneCtx === filterCtx) return false;
+    if (state.filterDoneAt && nowMs() - state.filterDoneAt < 15000) return false;
+    const tryKey = filterCtx + '|' + normUrl(doc.URL);
+    if (lastFilterTriedKey === tryKey) return false;
+    lastFilterTriedKey = tryKey;
+    markFilterAttempted(filterCtx);
+
+    if (ctx === 'detail' && await applyHeaderStatusFilter(doc, runId, filterCtx)) return true;
 
     const ctrl = [...doc.querySelectorAll('a,button,label,input[type="checkbox"],.el-tabs__item,[class*="tab"]')]
       .find((el) => visible(el) && !el.closest('tr,tbody,.el-table') &&
@@ -784,9 +1024,11 @@
       log('切换到「未评」筛选：', text(ctrl));
       realClick(ctrl);
       await sleep(CFG.filterSettleDelay);
+      await waitFor(() => rowsReady(doc), CFG.filterLoadTimeout);
       if (isLive(runId)) routeSoon(100);
       return true;
     }
+
     const sel = [...doc.querySelectorAll('select')].find(
       (s) => visible(s) && [...s.options].some((o) => /未评|未完成|待评|待评价/.test(o.text)));
     if (sel) {
@@ -795,6 +1037,7 @@
       sel.dispatchEvent(new (pageWin(doc).Event)('change', { bubbles: true }));
       log('状态下拉切换到', opt.text);
       await sleep(CFG.filterSettleDelay);
+      await waitFor(() => rowsReady(doc), CFG.filterLoadTimeout);
       if (isLive(runId)) routeSoon(100);
       return true;
     }
@@ -802,6 +1045,7 @@
   }
   function isNextLike(el) {
     const label = elementLabel(el);
+    if (/追加/.test(label)) return false;
     if (/^(下一页|下页|›|»|》|>)$/.test(label)) return true;
     const sig = [el.getAttribute('aria-label'), el.getAttribute('title'), el.className, el.id]
       .filter(Boolean).join(' ');
@@ -820,8 +1064,13 @@
       const tm = text(root).match(/共\s*(\d+)\s*页/) || text(root).match(/\/\s*(\d+)/);
       if (tm) total = Math.max(total, Number(tm[1]));
       if (!next) {
-        next = [...root.querySelectorAll('a,button,li,[role="button"]')]
+        next = [...root.querySelectorAll('button.btn-next, a.btn-next, .layui-laypage-next, a, button, li, [role="button"]')]
           .find((el) => visible(el) && !isDisabled(el) && isNextLike(el)) || null;
+      }
+      if (!next && (!total || page < total)) {
+        const targetText = String(page + 1);
+        next = [...root.querySelectorAll('a,button,li,[role="button"]')]
+          .find((el) => visible(el) && !isDisabled(el) && elementLabel(el) === targetText) || null;
       }
     }
     if (page === 1) {
@@ -832,7 +1081,7 @@
         if (p) page = p;
       } catch (e) {}
     }
-    if (!next) next = findByText(doc, ['下一页', '下页'], ['上一页', '上页']);
+    if (!next) next = findByText(doc, ['下一页', '下页'], ['上一页', '上页', '追加']);
     const hasNext = !!next && (total ? page < total : true);
     return { page, total, hasNext, next };
   }
@@ -850,27 +1099,29 @@
     }
     const beforeSig = rowSignature(doc);
     const beforeUrl = doc.URL;
-    markProgress(`本页无待评，翻到第 ${info.page + 1} 页（累计 ${state.completed} 条）`, 'opening-next-page');
+    const beforePage = info.page;
+    markProgress(`本页无待评，自动翻到第 ${info.page + 1} 页（累计 ${state.completed} 条）`, 'opening-next-page');
     realClick(info.next);
     await sleep(CFG.navSettleDelay);
     const changed = await waitFor(() => {
       const p = detectPage();
+      if (isPageLoading(p.doc)) return false;
       return normUrl(p.url) !== normUrl(beforeUrl) ||
+        pageInfo(p.doc).page !== beforePage ||
         (rowsReady(p.doc) && rowSignature(p.doc) !== beforeSig);
     }, CFG.nextPageTimeout);
     if (!changed) {
       if (isLive(runId)) {
-        warnRun('下一页暂未响应，正在重新扫描当前页', 'waiting-next-page');
+        warnRun('下一页响应较慢，正在重新扫描当前页', 'waiting-next-page');
         routeSoon(CFG.idleRescan);
       }
       return true;
     }
     if (!isLive(runId)) return true;
-    // 翻页不会产生新的待评项，复核期间必须保留 verifyReloaded。
     state.emptyScans = 0;
     state.lastProgressAt = nowMs();
     saveState();
-    routeSoon(120);
+    routeSoon(CFG.domSettleDelay);
     return true;
   }
 
@@ -920,12 +1171,12 @@
     inputs.forEach((el, i) => {
       const v = scoreFor(el, i);
       setValue(el, String(v));
-      if (String(el.value) === String(v)) filled++;
+      if (String(el.value).trim() === String(v)) filled++;
       dlog('填分', v, 'maxscore=', el.getAttribute('maxscore'), el.id || el.name || '');
     });
     const win = pageWin(doc);
     const refreshScore = win[CFG.siteAdapter.scoreRefreshFunction];
-    if (typeof refreshScore === 'function') {         // 计分函数名按本校页面适配
+    if (typeof refreshScore === 'function') {
       try { refreshScore.call(win); log('已调用页面总分函数重新计分'); } catch (e) { log('页面总分函数调用失败', e); }
     }
     return { inputs, filled };
@@ -938,8 +1189,8 @@
     boxes.forEach((el) => setValue(el, CFG.comment));
     return boxes.length;
   }
+
   /* ==================== 弹窗处理 ==================== */
-  // 使用同一套文案规则处理原生 alert 和网页组件，避免两条路径行为不一致。
   function isSuccessMessage(message) {
     const t = String(message || '').replace(/\s+/g, '');
     if (/失败|错误|异常|未完成|未提交|不成功|尚未|未能|没有成功/.test(t)) return false;
@@ -965,7 +1216,6 @@
     return PATTERNS.validationError.test(t) ? t.slice(0, 160) : '';
   }
   function classifyDialog(message, mode) {
-    // 入口阶段也识别关闭提示，避免把已关闭的入口误当成普通导航超时。
     if (isClosedText(message)) return 'closed';
     if (mode !== 'submit') return '';
     if (isSubmitConfirmationText(message)) return 'confirm';
@@ -988,8 +1238,6 @@
           if (!wrappers[method]) {
             originals[method] = win[method];
             nativeOriginals[method] = win[method];
-            // 从 document-start 起保留一个被动包装，页面缓存的函数引用也能在提交时生效。
-            // 没有有效操作范围时透传，停止后不会继续自动确认。
             wrappers[method] = function (message) {
               if (passThroughDepth) return nativeOriginals[method].apply(win, arguments);
               const current = scope;
@@ -1005,10 +1253,9 @@
               finally { passThroughDepth--; }
             };
           } else if (win[method] !== wrappers[method]) {
-            // 某些页面会在启动后重写 alert。将其原有实现接到被动包装器后面。
             originals[method] = win[method];
           }
-          try { win[method] = wrappers[method]; } catch (error) { /* 无法修改时保留浏览器原行为。 */ }
+          try { win[method] = wrappers[method]; } catch (error) {}
         }
       },
       arm(next) {
@@ -1028,7 +1275,7 @@
     const refresh = () => {
       for (const doc of docs()) {
         const bridge = installNativeDialogBridge(pageWin(doc));
-        if (bridge.arm({ id, mode, onDialog, live: () => isLive(runId), expiresAt: nowMs() + 6000 })) {
+        if (bridge.arm({ id, mode, onDialog, live: () => isLive(runId), expiresAt: nowMs() + CFG.dialogScopeTtl })) {
           bridges.add(bridge);
         }
       }
@@ -1046,7 +1293,6 @@
     if (result === 'confirm') return;
     if (result === 'success') submitAlertSuccess = true;
     if (result === 'closed' || result === 'error') lastDialogError = message;
-    // 弹窗返回后页面可能立刻导航，成功凭证必须在站点继续执行前写入。
     if (state.pendingKey && state.phase === 'submitting') {
       const old = state.submitEvidence;
       if (old?.kind === 'error' || old?.kind === 'closed') return;
@@ -1075,7 +1321,6 @@
           const result = classifyDialog(content, 'submit');
           if (!result) continue;
           const button = findDialogButton(root, result === 'confirm');
-          // 先登记再点击，避免回调重入或动画期间重复触发提交。
           if (button) handled.set(root, content);
           recordDialogResult(result, content);
           if (button) {
@@ -1096,7 +1341,21 @@
       ? direct
       : findByText(doc, SUBMIT_LABELS, SUBMIT_EXCLUDE);
   }
-  function backOrNavigate(target, page) {
+  function findBackButton(doc) {
+    const direct = doc.querySelector(SEL.back);
+    if (direct && visible(direct) && !isDisabled(direct)) return direct;
+    return [...doc.querySelectorAll('a,button,[role="button"],span')]
+      .find((el) => visible(el) && !el.closest(`#${PANEL_ID}`) && !isDisabled(el) &&
+        el.getBoundingClientRect().top < 160 && /^(返回|←\s*返回)$/.test(text(el))) || null;
+  }
+  function backOrNavigate(target, page, doc) {
+    setNavLock(CFG.navGraceTimeout);
+    const backBtn = doc && findBackButton(doc);
+    if (backBtn) {
+      log('点击页面自带返回按钮');
+      realClick(backBtn);
+      return;
+    }
     const ref = document.referrer;
     if (history.length > 1 && ref && target && isSameUrl(ref, target)) {
       history.back();
@@ -1109,46 +1368,63 @@
     if (history.length > 1) history.back();
     else location.reload();
   }
-  function goBack(runId, message) {
+  function goBack(runId, message, doc) {
     if (!isLive(runId)) return;
     const ref = document.referrer;
     const target = state.returnUrl ||
       (ref && normUrl(ref).indexOf(location.host) >= 0 ? ref : state.mainListUrl);
-    state.walkPages = [];               // 重新从当前页走一遍，靠 doneRows 跳过已评
+    state.walkPages = [];
     state.phase = 'leaving';
-    markProgress(message || `提交成功，累计 ${state.completed} 条，正在返回列表`, 'leaving');
+    markProgress(message || `累计已提交 ${state.completed} 条，正在返回列表`, 'leaving');
     saveState();
-    backOrNavigate(target, state.pageCursor);
+    backOrNavigate(target, state.pageCursor, doc);
   }
-  function afterSubmitSuccess(key, runId) {
-    recordCompleted(key);
-    if (state.pendingRowKey) rememberRow(state.pendingRowKey);
+  async function afterSubmitSuccess(formKey, runId, doc) {
+    recordCompletedForm(formKey, state.pendingRowKey);
     state.pendingKey = ''; state.pendingRowKey = '';
     state.emptyScans = 0; state.verifyReloaded = false;
+    state.phase = 'leaving';
     state.lastProgressAt = nowMs();
     saveState();
     disarmDialogAutoConfirm();
-    goBack(runId);
+    setNavLock(CFG.navGraceTimeout);
+    markProgress(`提交成功（累计 ${state.completed} 条），等待页面自动返回`, 'leaving');
+
+    const autoLeft = await waitFor(() => {
+      if (!isLive(runId)) return true;
+      return detectPage().type !== 'form';
+    }, CFG.autoRedirectWait);
+
+    if (!isLive(runId)) return;
+    if (autoLeft) {
+      clearNavLock();
+      routeSoon(CFG.navSettleDelay);
+      return;
+    }
+    goBack(runId, `提交成功（累计 ${state.completed} 条），手动返回列表`, doc);
   }
-  function leaveUnresolvedForm(key, runId, closed) {
+  function leaveUnresolvedForm(formKey, runId, closed, doc) {
     disarmDialogAutoConfirm();
-    const row = state.pendingRowKey || key;
+    const row = state.pendingRowKey || formKey;
     if (closed) recordSkipped(row, '评价通道已关闭');
     else recordUnconfirmed(row);
     state.pendingKey = '';
     state.pendingRowKey = '';
     const message = closed ? '评价通道已关闭，已跳过本条' : '未确认提交结果，本条待复核';
-    if (!state.returnUrl && !state.mainListUrl) { stopRun(message); return; }
-    goBack(runId, message + '，正在返回列表');
+    if (!state.returnUrl && !state.mainListUrl && !(doc && findBackButton(doc))) {
+      stopRun(message);
+      return;
+    }
+    goBack(runId, message + '，正在返回列表', doc);
   }
   function recoverSubmitAfterNavigation(doc, kind) {
     if (!state.pendingKey || state.phase !== 'submitting') return;
     const row = state.pendingRowKey;
-    const evidence = submissionEvidence(state.pendingKey);
-    const confirmed = evidence?.kind === 'success' || isSuccessText(doc) || dataRows(doc).some(el =>
-      rowStatus(el) === 'done' && entryKey(el, kind) === row);
+    const formKey = state.pendingKey;
+    const evidence = submissionEvidence(formKey);
+    const confirmed = evidence?.kind === 'success' || isSuccessText(doc);
     if (evidence?.kind === 'error') {
-      recordUnconfirmed(row || state.pendingKey);
+      recordUnconfirmed(row || formKey, evidence.message || '提交校验未通过');
       const message = `提交被页面校验拦截，已列入待复核并继续处理其他问卷：${evidence.message}`;
       state.pendingKey = '';
       state.pendingRowKey = '';
@@ -1158,11 +1434,13 @@
       warnRun(message, 'recovering-submit');
       return;
     }
-    if (evidence?.kind === 'closed' || closedNotices().size) recordSkipped(row || state.pendingKey, '提交时评价通道已关闭');
-    else if (confirmed) {
-      recordCompleted(state.pendingKey);
-      rememberRow(row);
-    } else recordUnconfirmed(row || state.pendingKey);
+    if (evidence?.kind === 'closed' || closedNotices().size) {
+      recordSkipped(row || formKey, '提交时评价通道已关闭');
+    } else if (confirmed) {
+      recordCompletedForm(formKey, row);
+    } else {
+      recordUnconfirmed(row || formKey, '提交后已离开表单，结果待复核');
+    }
     state.pendingKey = '';
     state.pendingRowKey = '';
     state.phase = kind;
@@ -1173,12 +1451,11 @@
     const evidence = state.submitEvidence;
     return evidence && evidence.key === key ? evidence : null;
   }
-  async function waitSubmitResult(doc, key, runId, timeout) {
-    // 恢复页面和恢复标签页时也重新启用弹窗处理，无需再次点击提交。
+  async function waitSubmitResult(doc, formKey, runId, timeout) {
     armDialogAutoConfirm();
     const outcome = await waitForValue(() => {
       if (!isLive(runId)) return 'cancelled';
-      const evidence = submissionEvidence(key);
+      const evidence = submissionEvidence(formKey);
       if (evidence?.kind === 'closed' || isClosedText(lastDialogError) || closedNotices().size) return 'closed';
       if (evidence?.kind === 'error' || lastDialogError) return 'error';
       const page = detectPage();
@@ -1187,30 +1464,30 @@
     }, timeout);
     if (!isLive(runId)) return;
     disarmDialogAutoConfirm();
-    if (outcome === 'closed') return leaveUnresolvedForm(key, runId, true);
-    if (outcome === 'left') { routeSoon(CFG.navSettleDelay); return; }
-    if (outcome === 'success') return afterSubmitSuccess(key, runId);
-    const error = lastDialogError || submissionEvidence(key)?.kind === 'error' && submissionEvidence(key).message || collectFormErrors(doc);
+    if (outcome === 'closed') return leaveUnresolvedForm(formKey, runId, true, doc);
+    if (outcome === 'left') { clearNavLock(); routeSoon(CFG.navSettleDelay); return; }
+    if (outcome === 'success') return afterSubmitSuccess(formKey, runId, doc);
+    const error = lastDialogError || (submissionEvidence(formKey)?.kind === 'error' && submissionEvidence(formKey).message) || collectFormErrors(doc);
     if (error) {
-      recordUnconfirmed(state.pendingRowKey || key);
+      recordUnconfirmed(state.pendingRowKey || formKey, error);
       state.pendingKey = ''; state.pendingRowKey = '';
       disarmDialogAutoConfirm();
       warnRun(`提交被页面校验拦截，已列入待复核并继续：${error}`, 'recovering-submit');
-      goBack(runId, '单条问卷提交未通过校验，返回列表继续处理');
+      goBack(runId, '单条问卷提交未通过校验，返回列表继续处理', doc);
       return;
     }
-    leaveUnresolvedForm(key, runId, false);
+    leaveUnresolvedForm(formKey, runId, false, doc);
   }
   function hasPlainClosedNotice(doc) {
-    return [...doc.body.children].some(el => el.id !== PANEL_ID &&
-      ![...previousNotices].some(old => el.contains(old)) &&
+    return [...doc.body.children].some((el) => el.id !== PANEL_ID &&
+      ![...previousNotices].some((old) => el.contains(old)) &&
       visible(el) && text(el).length < 200 && isClosedText(text(el)));
   }
   async function waitFormReady(doc, runId) {
     const loaded = await waitForValue(() => {
       if (!isLive(runId)) return 'cancelled';
       if (closedNotices().size || hasPlainClosedNotice(doc)) return 'closed';
-      if (collectScoreInputs(doc).length) return 'ready';
+      if (!isPageLoading(doc) && collectScoreInputs(doc).length) return 'ready';
       return null;
     }, CFG.domLoadTimeout);
     return loaded || null;
@@ -1224,50 +1501,57 @@
     }
     return { inputs, filled, comments };
   }
-  async function leaveOrContinue(doc, key, runId, formResult) {
+  async function leaveOrContinue(doc, formKey, runId, formResult) {
     if (!isLive(runId)) return;
-    const { inputs, filled, comments } = formResult;
+    const { filled, comments } = formResult;
     markProgress(`填写 ${filled} 道打分题${comments ? ` + ${comments} 个评语` : ''}`, 'form');
     await sleep(CFG.waitAfterFill);
     if (!isLive(runId)) return;
-    if (closedNotices().size || hasPlainClosedNotice(doc)) return leaveUnresolvedForm(key, runId, true);
+    if (closedNotices().size || hasPlainClosedNotice(doc)) return leaveUnresolvedForm(formKey, runId, true, doc);
     if (state.dryRun) { finishDryRun(filled); return; }
     const submit = findSubmitButton(doc);
     if (!submit) { failRun('找不到提交按钮（检查 SEL.submit / SUBMIT_LABELS）'); return; }
 
     state.phase = 'submitting';
-    state.currentKey = key;
-    state.pendingKey = key;
+    state.currentKey = formKey;
+    state.pendingKey = formKey;
     state.submitEvidence = null;
     state.lastProgressAt = nowMs();
     saveState(); render();
 
     lastDialogError = '';
     armDialogAutoConfirm();
-    log('点击提交', key, text(submit).slice(0, 30));
+    log('点击提交', formKey, text(submit).slice(0, 30));
     realClick(submit);
-    markProgress('已点击提交，等待页面结果', 'submitting');
-    return waitSubmitResult(doc, key, runId, CFG.submitTimeout);
+    markProgress('已点击提交，等待服务器响应', 'submitting');
+    return waitSubmitResult(doc, formKey, runId, CFG.submitTimeout);
   }
   async function handleForm(doc, runId) {
-    // 同一问卷模板可用于多次发放，优先用进入表单前的行标识。
-    const key = state.pendingRowKey || getFormKey(doc);
-    if (state.completedKeys.includes(key)) {
-      rememberRow(state.pendingRowKey);
+    if (state.phase === 'leaving' && isNavLocked()) return;
+    if (state.filterDoneCtx) {
+      state.filterDoneCtx = '';
+      state.filterDoneAt = 0;
+      lastFilterTriedKey = '';
+      saveState();
+    }
+
+    const formKey = getFormKey(doc);
+    if (state.completedFormKeys.includes(formKey)) {
+      if (state.pendingRowKey) rememberRow(state.pendingRowKey);
       state.pendingRowKey = '';
-      goBack(runId, '该问卷已处理，返回列表');
+      goBack(runId, '该问卷已提交过，返回列表', doc);
       return;
     }
     if (state.pendingKey && state.phase === 'submitting') {
-      return waitSubmitResult(doc, state.pendingKey, runId, 12000);
+      return waitSubmitResult(doc, state.pendingKey, runId, CFG.submitTimeout);
     }
     const ready = await waitFormReady(doc, runId);
     if (!isLive(runId) || ready === 'cancelled') return;
-    if (ready === 'closed') return leaveUnresolvedForm(key, runId, true);
-    if (!ready) { failRun('表单加载超时，没找到打分框'); return; }
+    if (ready === 'closed') return leaveUnresolvedForm(formKey, runId, true, doc);
+    if (!ready) { failRun('表单加载超时，没找到打分框（网络可能中断）'); return; }
     const formResult = fillForm(doc);
     if (formResult.error) { failRun(formResult.error); return; }
-    return leaveOrContinue(doc, key, runId, formResult);
+    return leaveOrContinue(doc, formKey, runId, formResult);
   }
 
   /* ==================== 列表 / 详情流程 ==================== */
@@ -1294,8 +1578,7 @@
     return found;
   }
   function watchNotices(doc, onClosed) {
-    // 仅在等待入口响应时观察新增文本，也能捕获没有组件类名的短暂通知。
-    const observer = new MutationObserver(records => {
+    const observer = new MutationObserver((records) => {
       for (const record of records) {
         const nodes = record.type === 'characterData' ? [record.target] : record.addedNodes;
         for (const node of nodes) {
@@ -1310,17 +1593,16 @@
         }
       }
     });
-    observer.observe(doc.body, {childList: true, subtree: true, characterData: true});
+    observer.observe(doc.body, { childList: true, subtree: true, characterData: true });
     return () => observer.disconnect();
   }
   function dismissClosedNotice(el) {
     const root = el?.closest('.el-message-box,.el-dialog,.layui-layer,.ant-modal,[role="dialog"]');
     if (!root) return;
-    const ok = [...root.querySelectorAll('button,a,[role="button"]')].find(btn =>
+    const ok = [...root.querySelectorAll('button,a,[role="button"]')].find((btn) =>
       visible(btn) && !isDisabled(btn) && /^(确定|知道了|我知道了|关闭|好的)$/.test(text(btn)));
     if (ok) realClick(ok);
   }
-
   function watchNoticesAcrossDocs(onNotice) {
     const cleanups = docs().map((doc) => watchNotices(doc, onNotice));
     return () => { while (cleanups.length) cleanups.pop()(); };
@@ -1341,7 +1623,7 @@
     };
     cancelEntry = cleanup;
     try {
-      entryDialogScope = createDialogScope('entry', result => { if (result === 'closed') closed = true; }, runId);
+      entryDialogScope = createDialogScope('entry', (result) => { if (result === 'closed') closed = true; }, runId);
       restoreClick = clickSameTab(button);
       return await waitForValue(() => {
         if (cancelled || !isLive(runId)) return 'cancelled';
@@ -1364,7 +1646,6 @@
     }
   }
   async function tryEntry(button, kind, runId) {
-    // 只接收本次点击的新提示。上一条的动画可能和下一条的导航重叠。
     previousNotices = closedNotices(true);
     return clickAndWaitNav(button, kind, runId);
   }
@@ -1373,7 +1654,7 @@
     if (!isLive(runId)) return true;
     const entry = nextEntry(doc, kind);
     if (!entry) return false;
-    const {key, button} = entry;
+    const { key, button } = entry;
     const fromList = kind === 'list';
     resetTransientBeforeEntry();
     state.returnUrl = doc.URL;
@@ -1387,7 +1668,7 @@
       state.walkPages = [];
     }
     noteAction();
-    markProgress(fromList ? '正在打开问卷' : '正在打开评价', fromList ? 'opening-detail' : 'opening-form');
+    markProgress(fromList ? '正在打开问卷详情' : '正在打开评价表单', fromList ? 'opening-detail' : 'opening-form');
     const result = await tryEntry(button, kind, runId);
     if (!isLive(runId) || result === 'cancelled') return true;
     if (result === 'opened') {
@@ -1400,25 +1681,27 @@
       recordSkipped(key, '评价入口已关闭');
       markProgress('评价通道已关闭，已跳过本条，继续检查下一条', kind);
     } else {
-      recordUnconfirmed(key);
-      warnRun('入口未响应，本条已列为待复核，继续检查下一条', kind);
+      recordUnconfirmed(key, '点击入口超时未响应');
+      warnRun('入口响应超时，本条已列为待复核，继续检查下一条', kind);
     }
     routeSoon(CFG.navSettleDelay);
     return true;
   }
-  function returnToList(runId) {
+  function returnToList(runId, doc) {
     if (!isLive(runId)) return;
     if (state.qKey) rememberRow(state.qKey);
     state.qKey = ''; state.pendingRowKey = '';
     state.walkCtx = ''; state.walkPages = [];
+    state.filterDoneCtx = ''; state.filterDoneAt = 0; lastFilterTriedKey = '';
     state.emptyScans = 0; state.verifyReloaded = false;
     state.phase = 'leaving';
     markProgress(`本份问卷已处理完，返回问卷列表继续检查（累计 ${state.completed} 条）`, 'leaving');
     saveState();
     const target = state.mainListUrl || document.referrer;
-    backOrNavigate(target, state.mainListPage);
+    backOrNavigate(target, state.mainListPage, doc);
   }
   async function handleDetail(doc, runId) {
+    clearNavLock();
     if (!await waitRows(doc, runId)) return;
     recoverSubmitAfterNavigation(doc, 'detail');
     if (!isLive(runId)) return;
@@ -1429,11 +1712,11 @@
     const ctx = 'detail:' + (state.qKey || normUrl(doc.URL));
     if (await goNextPage(doc, ctx, runId)) return;
 
-    // 关键修复：详情页翻到头 ≠ 全部完成，必须回主列表找下一份问卷
-    if (state.mainListUrl) { returnToList(runId); return; }
+    if (state.mainListUrl) { returnToList(runId, doc); return; }
     await verifyThenFinish(doc, runId);
   }
   async function handleList(doc, runId) {
+    clearNavLock();
     if (!await waitRows(doc, runId)) return;
     recoverSubmitAfterNavigation(doc, 'list');
     if (!isLive(runId)) return;
@@ -1455,6 +1738,7 @@
       state.emptyScans = 0;
       markProgress('未发现待评项，强制刷新列表复核一次（防状态缓存）', 'verify');
       saveState();
+      setNavLock(CFG.navGraceTimeout);
       location.assign(withCacheBust(state.mainListUrl || doc.URL, 1));
       return;
     }
@@ -1468,13 +1752,14 @@
     finishRun(`本轮扫描结束，已提交 ${state.completed} 条，跳过关闭或过期 ${state.skippedRows.length} 条，待复核 ${state.unconfirmed.length} 条`);
   }
   async function handleUnknown(doc, runId) {
+    if (isNavLocked()) return;
     if (state.phase === 'submitting' && state.pendingKey) {
-      recordUnconfirmed(state.pendingRowKey || state.pendingKey);
+      recordUnconfirmed(state.pendingRowKey || state.pendingKey, '提交后跳转至未知页');
       state.pendingKey = '';
       state.pendingRowKey = '';
       warnRun('提交后页面正在切换，返回列表复核并继续', 'recovering-submit');
       disarmDialogAutoConfirm();
-      backOrNavigate(state.returnUrl || state.mainListUrl || document.referrer, state.pageCursor);
+      backOrNavigate(state.returnUrl || state.mainListUrl || document.referrer, state.pageCursor, doc);
       return;
     }
     const target = state.returnUrl || state.mainListUrl;
@@ -1482,6 +1767,7 @@
     if (state.unknownCount <= 2 && target && !isSameUrl(target, location.href)) {
       markProgress('页面类型未识别，返回评教列表', 'leaving');
       saveState();
+      setNavLock(CFG.navGraceTimeout);
       location.assign(withCacheBust(target, 1));
       return;
     }
@@ -1531,7 +1817,7 @@
     }
   }
   function patchHistory() {
-    const fire = () => { if (state.active && leader) routeSoon(100); };
+    const fire = () => { if (state.active && leader) { clearNavLock(); routeSoon(100); } };
     ['pushState', 'replaceState'].forEach((k) => {
       const orig = history[k];
       if (!orig) return;
@@ -1545,6 +1831,7 @@
     window.addEventListener('pagehide', () => {
       cancelEntry?.();
       disarmDialogAutoConfirm();
+      clearNavLock();
       clearTimeout(routeTimer);
       clearTimeout(domObserverTimer);
       routeSequence++;
@@ -1559,6 +1846,7 @@
   function resumeAfterRestore(reason) {
     if (busyToken) return;
     disarmDialogAutoConfirm();
+    clearNavLock();
     clearTimeout(routeTimer);
     clearTimeout(domObserverTimer);
     routeSequence++;
@@ -1570,7 +1858,7 @@
     render();
     if (state.active) {
       log('页面恢复，继续任务：', reason, state.phase);
-      routeSoon(50);
+      routeSoon(80);
     }
   }
   function startWatchdog() {
@@ -1585,18 +1873,18 @@
       rowCacheEpoch++;
       refreshPageContext();
       render();
-      if (!isLive() || busyToken || state.phase === 'submitting') return;
+      if (!isLive() || busyToken || state.phase === 'submitting' || isNavLocked()) return;
       clearTimeout(domObserverTimer);
-      domObserverTimer = setTimeout(() => routeSoon(0), 80);
+      domObserverTimer = setTimeout(() => routeSoon(0), 100);
     });
     observer.observe(document.documentElement, {
       childList: true, subtree: true, characterData: true, attributes: true,
       attributeFilter: ['class', 'style', 'aria-label', 'href', 'disabled'],
     });
-    // iframe 导航不改变父页 URL，也未必产生父文档 DOM 变更。
-    document.addEventListener('load', event => {
+    document.addEventListener('load', (event) => {
       if (event.target?.tagName !== 'IFRAME' || !runtime.ready) return;
       rowCacheEpoch++;
+      clearNavLock();
       refreshPageContext();
       render();
       if (isLive()) routeSoon(CFG.navSettleDelay);
@@ -1606,30 +1894,32 @@
       refreshLeadership();
       if (!wasLeader && leader) {
         state = loadState();
-        if (state.active) routeSoon(0);
+        if (state.active && !isNavLocked()) routeSoon(0);
       }
       syncState();
       if (location.href !== lastSeenUrl) {
         lastSeenUrl = location.href;
+        clearNavLock();
         lastPage = detectPage();
         rowCacheEpoch++;
         render();
-        if (isLive()) routeSoon(100);
+        if (isLive()) routeSoon(120);
       } else {
         render();
       }
       if (!isLive()) return;
-      if (!busyToken && nowMs() - (state.lastRouteAt || 0) > CFG.idleRescan) {
-        routeSoon(0);                       // 主动重扫，抓晚渲染/异步换表
+      if (!busyToken && !isNavLocked() && nowMs() - (state.lastRouteAt || 0) > CFG.idleRescan) {
+        routeSoon(0);
       }
       const idle = nowMs() - (state.lastProgressAt || state.startedAt || nowMs());
       if (idle > CFG.stallTimeout) {
         if (state.phase === 'submitting' && state.pendingKey) {
-          recordUnconfirmed(state.pendingRowKey || state.pendingKey);
+          recordUnconfirmed(state.pendingRowKey || state.pendingKey, '提交等待超时');
           failRun('提交等待超时，结果已列为待复核。为避免重复提交，已暂停任务');
           return;
         }
-        warnRun(`页面较长时间没有变化，已自动清理临时状态并继续扫描`, 'recovering-stall');
+        warnRun('页面较长时间没有变化，已自动清理临时状态并继续扫描', 'recovering-stall');
+        clearNavLock();
         lastDialogError = '';
         state.pendingKey = '';
         state.pendingRowKey = '';
@@ -1759,10 +2049,10 @@
       </div>
       <div class="cq-error" role="alert" hidden></div>`;
     const menu = panel.querySelector('details');
-    document.addEventListener('click', event => {
+    document.addEventListener('click', (event) => {
       if (menu.open && (!menu.contains(event.target) || event.target.closest('button'))) menu.open = false;
     }, true);
-    panel.addEventListener('keydown', event => {
+    panel.addEventListener('keydown', (event) => {
       if (menu.open && event.key === 'Escape') {
         menu.open = false;
         menu.querySelector('summary').focus();
@@ -1779,6 +2069,7 @@
     panel.querySelector(`#${STOP_ID}`).addEventListener('click', () => stopRun('已手动停止'));
     panel.querySelector(`#${SCAN_ID}`).addEventListener('click', () => {
       forceLead();
+      clearNavLock();
       if (!state.active) {
         state.dryRun = panel.querySelector(`#${DRY_ID}`).checked;
         state.status = 'running'; state.active = true; state.phase = 'idle';
@@ -1791,6 +2082,7 @@
     panel.querySelector(`#${RESET_ID}`).addEventListener('click', () => {
       cancelEntry?.();
       disarmDialogAutoConfirm();
+      clearNavLock();
       clearTimeout(routeTimer);
       clearTimeout(domObserverTimer);
       routeSequence++;
@@ -1817,26 +2109,44 @@
   }
   async function boot() {
     if (!document.body) return;
-    // document-start 到 DOMContentLoaded 之间，父页可能已完成启动。
     if (parentControlsFrame()) return;
-    // /base 可能直接承载问卷，也可能只是外壳。若跨域子框架已启动助手，交给子框架管理面板。
+
+    if (isLoginPage()) {
+      if (hasAutostartParam() || hasAutostartPending()) {
+        markAutostartPending();
+        showLoginWaitBanner();
+      }
+      return;
+    }
+
     if (isBaseShell() && detectPage().type === 'other') {
-      await new Promise((resolve) => {
-        childReadyResolver = resolve;
-        setTimeout(resolve, 650);
-      });
-      childReadyResolver = null;
-      lastPage = detectPage();
-      if (window.__cqEvalChildReadyV38__ && (lastPage.type === 'other' || childControlsPage(lastPage))) return;
-      if (lastPage.type === 'other') {
+      const shouldAutostart = hasAutostartParam() || hasAutostartPending();
+      if (shouldAutostart) {
+        runBaseAutostart();
+      }
+      const checkShellFallback = () => {
+        if (window.__cqEvalChildReadyV41__) return;
+        lastPage = detectPage();
+        if (lastPage.type !== 'other' || childControlsPage(lastPage)) return;
+        if (!hasEvalIframe()) return;
         shellFallback = true;
         state.status = 'warning';
         state.phase = 'frame-help';
-        state.message = '评教页位于子框架，当前页尚未识别到问卷。请确认脚本管理器允许脚本在框架页面运行。';
-      }
+        state.message = '评教页位于子框架且长时间未响应，请确认油猴已开启“允许运行用户脚本”并允许在框架页面运行。';
+        buildUI();
+        render();
+      };
+      shellFallbackTimer = setTimeout(checkShellFallback, 15000);
+      document.addEventListener('load', (e) => {
+        if (e.target?.tagName === 'IFRAME' && hasEvalIframe() && !window.__cqEvalChildReadyV41__) {
+          clearTimeout(shellFallbackTimer);
+          shellFallbackTimer = setTimeout(checkShellFallback, 12000);
+        }
+      }, true);
+      return;
     }
+
     lastPage = detectPage();
-    // 先启动的可互访子页已有面板时，由它继续驱动，避免重复面板。
     if (childControlsPage(lastPage)) return;
     buildUI();
     refreshLeadership();
@@ -1847,9 +2157,16 @@
       try { window.top.postMessage({ type: FRAME_READY_TYPE }, '*'); } catch (error) {}
     }
     lastSeenUrl = location.href;
-    if (state.active && leader) { log('恢复未完成任务', state.runId); routeSoon(120); }
+    if (state.active && leader) {
+      log('恢复未完成任务', state.runId);
+      routeSoon(150);
+    } else if (!autostartConsumed && (hasAutostartParam() || hasAutostartPending()) && lastPage.type !== 'other') {
+      autostartConsumed = true;
+      clearAutostartPending();
+      log('直接进入评教页且存在自动启动信号，立即开始评教');
+      startRun(false);
+    }
   }
-  // 导航后的内联脚本可能在 DOMContentLoaded 前 alert，先恢复提交范围。
   if (state.active && state.phase === 'submitting' && state.pendingKey) {
     refreshLeadership();
     if (leader) armDialogAutoConfirm();
